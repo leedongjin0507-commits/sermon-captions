@@ -29,7 +29,10 @@ button:focus-visible,select:focus-visible{outline:2px solid var(--accent);outlin
 .en{font-size:calc(var(--ks)*.72);color:var(--en);line-height:1.45;margin-top:4px}
 .ko.wait{color:#6b625b;font-style:italic;font-size:calc(var(--ks)*.7)}
 .t{font-size:12px;color:#5f5650;margin-right:6px;font-variant-numeric:tabular-nums}
-#interim{font-size:calc(var(--ks)*.72);color:var(--accent);opacity:.85;padding:12px 0;min-height:1em}
+#interim{padding:12px 0 24px;min-height:1em}
+#interim .lk{font-size:var(--ks);color:var(--accent);line-height:1.5}
+#interim .le{font-size:calc(var(--ks)*.72);color:var(--accent);opacity:.6;margin-top:4px}
+body.koOnly #interim .le,body.enOnly #interim .lk{display:none}
 body.koOnly .en,body.enOnly .ko{display:none}
 body.enOnly .en{font-size:var(--ks);color:var(--ko)}
 #empty{color:var(--en);font-size:15px;line-height:1.7;max-width:34em}
@@ -54,7 +57,7 @@ footer button,footer select{flex:none;padding:0 12px}
 
 <main id="feed">
   <div id="empty">
-    <p><b>▶ 시작</b>을 누르고 마이크 권한을 허용하세요. 영어 설교가 문장 단위로 아래에 <b>한국어 번역 + 영어 원문</b>으로 쌓입니다.</p>
+    <p><b>▶ 시작</b>을 누르고 마이크 권한을 허용하세요. 영어 설교가 몇 단어 단위로 곧바로 <b>한국어 번역 + 영어 원문</b>으로 쌓입니다.</p>
     <p>• 화면이 꺼지면 인식이 멈춥니다. 예배 중엔 화면을 켜 두세요(앱이 자동으로 꺼짐을 막아 봅니다).<br>
     • 스피커 가까이 앉을수록 정확해집니다.<br>
     • 기록은 이 폰에 자동 저장되며, 아래 <b>저장</b>으로 텍스트 파일을 받을 수 있습니다.</p>
@@ -79,19 +82,15 @@ footer button,footer select{flex:none;padding:0 12px}
 <div id="sheet">
   <div class="box">
     <label>글자 크기 <input id="size" type="range" min="16" max="36" step="1" value="22"></label>
-    <label>설교자 영어 억양 (인식 정확도에 영향)
+    <label>인식 언어
       <select id="lang">
-        <option value="en-US">미국 영어 (기본)</option>
-        <option value="en-GB">영국 영어</option>
-        <option value="en-NG">나이지리아 영어</option>
-        <option value="en-KE">케냐 영어</option>
-        <option value="en-GH">가나 영어</option>
-        <option value="en-ZA">남아공 영어</option>
+        <option value="en-US">영어 (미국식, 기본)</option>
+        <option value="en-GB">영어 (영국식)</option>
       </select>
     </label>
     <label>번역 방식
       <select id="tx">
-        <option value="sentence">문장이 끝날 때마다 번역</option>
+        <option value="sentence">실시간 번역</option>
         <option value="off">번역 끄기 (영어만 받아쓰기)</option>
       </select>
     </label>
@@ -112,8 +111,8 @@ const store = {
 
 let segs = store.get('segs', []);        // {t, en, ko}
 let prefs = store.get('prefs', {size:22, lang:'en-US', view:'both', tx:'sentence'});
-let running=false, rec=null, buffer='', flushTimer=null, wakeLock=null, restarts=0;
-let committedIdx = new Set();
+if(!['en-US','en-GB'].includes(prefs.lang)) prefs.lang='en-US';
+let running=false, rec=null, wakeLock=null;
 
 function toast(s){const m=$('msg');m.textContent=s;m.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>m.style.display='none',2600)}
 function setStatus(on,txt){$('dot').classList.toggle('on',on);$('stxt').textContent=txt}
@@ -165,55 +164,84 @@ async function translate(text){
     return null;
   }
 }
-let txQueue=Promise.resolve();
-function commitSentence(en){
+// 확정된 조각: 바로 병렬 번역 (순서는 data-i로 유지)
+function commitChunk(en){
   en=en.replace(/\s+/g,' ').trim();
   if(!en) return;
   const i=segs.push({t:Date.now(),en,ko:null})-1;
   store.set('segs',segs);addSegDom(i);
   if(prefs.tx==='off') return;
-  txQueue=txQueue.then(async()=>{
-    const ko=await translate(en);
+  translate(en).then(ko=>{
     segs[i].ko = ko==null ? '(번역 실패 – 인터넷 확인)' : ko;
     store.set('segs',segs);updateSegDom(i);
   });
 }
-// 들어온 확정 텍스트를 문장 단위로 잘라서 번역. 끝맺음이 없으면 잠시 기다렸다가 통째로.
-function feedText(txt){
-  buffer += ' '+txt;
-  const parts = buffer.match(/[^.?!]+[.?!]+["')\]]*|[^.?!]+$/g) || [];
-  buffer='';
-  parts.forEach((p,k)=>{
-    const done=/[.?!]["')\]]*\s*$/.test(p);
-    if(done || k<parts.length-1) commitSentence(p); else buffer=p;
-  });
-  // 너무 긴 미완성 문장은 바로 내보냄
-  if(buffer.split(/\s+/).length>40){commitSentence(buffer);buffer=''}
-  armFlush();
-}
-// 말이 3.5초 넘게 끊기면 끝맺음 없이 남은 말도 번역
-function armFlush(){
-  clearTimeout(flushTimer);
-  flushTimer=setTimeout(()=>{if(buffer.trim()){commitSentence(buffer);buffer='';interimEl.textContent=''}},3500);
+// 아직 말하는 중인 꼬리 부분: 계속 미리 번역해서 보여줌 (최신 요청만 반영)
+let liveReq=0, liveTimer=null, liveEn='', lastKo='';
+function showLive(en){
+  liveEn=en;
+  if(!en){interimEl.innerHTML='';lastKo='';}
+  else{
+    if(!interimEl.querySelector('.lk')) interimEl.innerHTML='<div class="lk"></div><div class="le"></div>';
+    interimEl.querySelector('.le').textContent=en;
+  }
+  if(nearBottom()) feed.scrollTop=feed.scrollHeight;
+  if(!en||prefs.tx==='off') return;
+  if(liveTimer) return; // 말이 계속 이어져도 0.4초마다 최신 내용으로 번역
+  liveTimer=setTimeout(async()=>{
+    liveTimer=null;
+    const src=liveEn; if(!src) return;
+    const id=++liveReq, ko=await translate(src);
+    if(id===liveReq&&ko&&liveEn.startsWith(src)){const k=interimEl.querySelector('.lk');if(k)k.textContent=ko;lastKo=ko}
+  },400);
 }
 
 /* ---------- 음성 인식 ---------- */
+// 문장 끝을 기다리지 않고, 4~12단어 정도 쌓이면 쉼표/마침표 기준으로 잘라 바로 번역
+const MAXW=12, MINW=4, HOLD=2;
+let sc=0; // 이번 인식 세션에서 이미 내보낸 단어 수
+function sessionWords(results){
+  let acc='';
+  for(let i=0;i<results.length;i++){
+    const t=results[i][0].transcript.trim();
+    if(!t) continue;
+    // 일부 iOS 버전은 누적 문장을 반복해서 줌 → 겹치면 긴 쪽만
+    if(acc && t.toLowerCase().startsWith(acc.toLowerCase())) acc=t;
+    else acc=(acc+' '+t).trim();
+  }
+  return acc?acc.split(/\s+/):[];
+}
+function process(words,isFinal){
+  if(sc>words.length) sc=words.length;
+  for(;;){
+    const stableEnd = isFinal?words.length:words.length-HOLD;
+    const avail = stableEnd-sc;
+    if(avail<MINW && !(isFinal&&avail>0)) break;
+    let cut=-1;
+    for(let k=Math.min(stableEnd,sc+MAXW)-1;k>=sc+MINW-1;k--){
+      if(/[.?!,;:]["')\]]*$/.test(words[k])){cut=k+1;break}
+    }
+    if(cut<0){
+      if(avail>=MAXW) cut=sc+MAXW;
+      else if(isFinal) cut=stableEnd;
+      else break;
+    }
+    commitChunk(words.slice(sc,cut).join(' '));
+    sc=cut;
+  }
+  showLive(words.slice(sc).join(' '));
+}
+let lastWords=[];
 function makeRec(){
   const r=new SR();
   r.lang=prefs.lang; r.continuous=true; r.interimResults=true; r.maxAlternatives=1;
-  committedIdx=new Set();
+  sc=0; lastWords=[];
   r.onstart=()=>setStatus(true,'듣는 중');
   r.onresult=e=>{
-    let interim='';
-    for(let i=0;i<e.results.length;i++){
-      const res=e.results[i];
-      if(res.isFinal){
-        if(!committedIdx.has(i)){committedIdx.add(i);feedText(res[0].transcript)}
-      }else interim+=res[0].transcript;
-    }
-    interimEl.textContent=(buffer+' '+interim).trim();
-    if(buffer.trim()&&interim) armFlush();
-    if(nearBottom()) feed.scrollTop=feed.scrollHeight;
+    lastWords=sessionWords(e.results);
+    const last=e.results[e.results.length-1];
+    process(lastWords, false);
+    if(last&&last.isFinal&&e.results.length&&[...e.results].every(x=>x.isFinal)) process(lastWords,true);
   };
   r.onerror=e=>{
     if(e.error==='not-allowed'||e.error==='service-not-allowed'){
@@ -226,14 +254,10 @@ function makeRec(){
     }
   };
   r.onend=()=>{
-    // 끝났는데 확정 안 된 말이 남아 있으면 살려서 넣기
-    const left=interimEl.textContent.replace(buffer.trim(),'').trim();
-    if(left) feedText(left);
-    interimEl.textContent=buffer.trim();
+    process(lastWords,true); // 남은 말 모두 내보내기
     if(running){
-      restarts++;
       setStatus(true,'다시 연결 중…');
-      setTimeout(()=>{if(running){try{rec=makeRec();rec.start()}catch(err){setTimeout(()=>running&&rec.start(),800)}}},250);
+      setTimeout(()=>{if(running){try{rec=makeRec();rec.start()}catch(err){setTimeout(()=>{try{running&&rec.start()}catch(e2){}},500)}}},50);
     }else setStatus(false,'멈춤');
   };
   return r;
@@ -246,7 +270,7 @@ document.addEventListener('visibilitychange',()=>{
 });
 function start(){
   if(!SR){toast('이 브라우저는 음성 인식을 지원하지 않습니다. 아이폰 Safari로 여세요.');return}
-  running=true;restarts=0;
+  running=true;
   $('toggle').classList.add('on');$('toggle').textContent='■ 멈춤';
   $('empty').style.display='none';
   rec=makeRec();
@@ -258,7 +282,6 @@ function stop(){
   $('toggle').classList.remove('on');$('toggle').textContent='▶ 시작';
   try{rec&&rec.stop()}catch(e){}
   if(wakeLock){wakeLock.release().catch(()=>{});wakeLock=null}
-  setTimeout(()=>{if(buffer.trim()){commitSentence(buffer);buffer='';interimEl.textContent=''}},600);
 }
 $('toggle').onclick=()=>running?stop():start();
 
@@ -284,7 +307,7 @@ let clearArmed=false;
 $('clearBtn').onclick=()=>{
   if(!clearArmed){clearArmed=true;$('clearBtn').textContent='정말 지울까요?';setTimeout(()=>{clearArmed=false;$('clearBtn').textContent='지우기'},3000);return}
   clearArmed=false;$('clearBtn').textContent='지우기';
-  segs=[];buffer='';interimEl.textContent='';store.set('segs',segs);render();
+  segs=[];showLive('');store.set('segs',segs);render();
 };
 
 /* ---------- 설정 ---------- */
@@ -300,7 +323,7 @@ applyPrefs();render();
 feed.scrollTop=feed.scrollHeight;
 if(!SR) setStatus(false,'음성 인식 미지원 브라우저');
 // 번역 안 된 채 남은 문장 다시 번역
-segs.forEach((s,i)=>{if(s.ko==null&&prefs.tx!=='off'){txQueue=txQueue.then(async()=>{const ko=await translate(s.en);if(ko){segs[i].ko=ko;store.set('segs',segs);updateSegDom(i)}})}});
+segs.forEach((s,i)=>{if(s.ko==null&&prefs.tx!=='off'){translate(s.en).then(ko=>{if(ko){segs[i].ko=ko;store.set('segs',segs);updateSegDom(i)}})}});
 }
 </script>
 </body>
