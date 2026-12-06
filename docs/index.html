@@ -57,7 +57,7 @@ footer button,footer select{flex:none;padding:0 12px}
 
 <main id="feed">
   <div id="empty">
-    <p><b>▶ 시작</b>을 누르고 마이크 권한을 허용하세요. 영어 설교가 몇 단어 단위로 곧바로 <b>한국어 번역 + 영어 원문</b>으로 쌓입니다.</p>
+    <p><b>▶ 시작</b>을 누르고 마이크 권한을 허용하세요. 처음 한 번은 <b>⚙︎ 설정</b>에서 Soniox API 키를 저장하세요. 영어 설교가 말하는 즉시 <b>한국어 번역 + 영어 원문</b>으로 쌓입니다.</p>
     <p>• 화면이 꺼지면 인식이 멈춥니다. 예배 중엔 화면을 켜 두세요(앱이 자동으로 꺼짐을 막아 봅니다).<br>
     • 스피커 가까이 앉을수록 정확해집니다.<br>
     • 기록은 이 폰에 자동 저장되며, 아래 <b>저장</b>으로 텍스트 파일을 받을 수 있습니다.</p>
@@ -82,7 +82,17 @@ footer button,footer select{flex:none;padding:0 12px}
 <div id="sheet">
   <div class="box">
     <label>글자 크기 <input id="size" type="range" min="16" max="36" step="1" value="22"></label>
-    <label>인식 언어
+    <label>인식 엔진
+      <select id="engine">
+        <option value="soniox">Soniox (빠름 · 유료 · 인식+번역 동시)</option>
+        <option value="ios">아이폰 내장 (무료 · 느림)</option>
+      </select>
+    </label>
+    <label id="keyRow">Soniox API 키 <small>(이 폰에만 저장됨)</small>
+      <span style="display:flex;gap:8px"><input id="sxkey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="키 붙여넣기" style="flex:1;font-size:16px;min-height:44px;padding:0 12px;border-radius:10px;border:1px solid var(--line);background:#2a2420;color:var(--ko)"><button id="sxkeySave" type="button">저장</button></span>
+      <span id="sxkeyState" style="font-size:13px"></span>
+    </label>
+    <label id="langRow">인식 언어 (아이폰 내장 엔진용)
       <select id="lang">
         <option value="en-US">영어 (미국식, 기본)</option>
         <option value="en-GB">영어 (영국식)</option>
@@ -111,6 +121,7 @@ const store = {
 
 let segs = store.get('segs', []);        // {t, en, ko}
 let prefs = store.get('prefs', {size:22, lang:'en-US', view:'both', tx:'sentence'});
+if(!prefs.engine) prefs.engine='soniox';
 if(!['en-US','en-GB'].includes(prefs.lang)) prefs.lang='en-US';
 let running=false, rec=null, wakeLock=null;
 
@@ -123,7 +134,9 @@ function hhmm(ts){const d=new Date(ts);return String(d.getHours()).padStart(2,'0
 function applyPrefs(){
   document.documentElement.style.setProperty('--ks',prefs.size+'px');
   document.body.className = prefs.view==='both'?'':prefs.view;
-  $('size').value=prefs.size;$('lang').value=prefs.lang;$('view').value=prefs.view;$('tx').value=prefs.tx;
+  $('size').value=prefs.size;$('lang').value=prefs.lang;$('view').value=prefs.view;$('tx').value=prefs.tx;$('engine').value=prefs.engine;
+  $('keyRow').style.display=prefs.engine==='soniox'?'grid':'none';$('langRow').style.display=prefs.engine==='soniox'?'none':'grid';
+  const k=sxKey();$('sxkeyState').textContent=k?('✓ 저장된 키: …'+k.slice(-4)):'키가 아직 없습니다';
   store.set('prefs',prefs);
 }
 function segHTML(s,i){
@@ -262,13 +275,157 @@ function makeRec(){
   };
   return r;
 }
+/* ---------- Soniox 실시간 인식+번역 ---------- */
+const SONIOX_URL='wss://stt-rt.soniox.com/transcribe-websocket';
+let sx=null; // {ws, ctx, stream, proc, cur, nfEn, nfKo, afterClose, finishing}
+function sxKey(){return store.get('sxkey','')}
+function sxConfig(){
+  const c={
+    api_key:sxKey(), model:'stt-rt-v6',
+    audio_format:'pcm_s16le', sample_rate:16000, num_channels:1,
+    language_hints:['en'], enable_endpoint_detection:true,
+    context:{
+      general:[{key:'domain',value:'Christian church worship service'},{key:'topic',value:'English sermon preached by an African pastor at an international church'}],
+      terms:['Hallelujah','Amen','Holy Spirit','Jesus Christ','Scripture','Gospel','righteousness','salvation'],
+      translation_terms:[{source:'Holy Spirit',target:'성령'},{source:'the Lord',target:'주님'},{source:'Gospel',target:'복음'}]
+    }
+  };
+  if(prefs.tx!=='off') c.translation={type:'one_way',target_language:'ko'};
+  return c;
+}
+function sxShowLive(){
+  if(!sx) return;
+  const en=(sx.cur.en+sx.nfEn).trim(), ko=(sx.cur.ko+sx.nfKo).trim();
+  if(!en&&!ko){interimEl.innerHTML='';return}
+  if(!interimEl.querySelector('.lk')) interimEl.innerHTML='<div class="lk"></div><div class="le"></div>';
+  interimEl.querySelector('.lk').textContent=ko;
+  interimEl.querySelector('.le').textContent=en;
+  if(nearBottom()) feed.scrollTop=feed.scrollHeight;
+}
+function sxClose(){ // 현재 블록을 기록으로 확정
+  const c=sx.cur;
+  if(c.en.trim()){
+    const i=segs.push({t:c.t,en:c.en.trim(),ko:prefs.tx==='off'?null:c.ko.trim()})-1;
+    store.set('segs',segs);addSegDom(i);
+    sx.lastIdx=i; sx.afterClose=true;
+  }
+  sx.cur={t:Date.now(),en:'',ko:''};
+}
+function sxOnTokens(tokens){
+  let nfEn='',nfKo='';
+  for(const t of tokens){
+    if(t.text==='<fin>') continue;
+    if(t.text==='<end>'){ if(t.is_final!==false) sxClose(); continue; }
+    const isKo=t.translation_status==='translation';
+    if(t.is_final){
+      if(isKo){
+        if(sx.afterClose&&!sx.cur.en&&sx.lastIdx!=null){ // 직전 블록의 번역이 늦게 도착
+          segs[sx.lastIdx].ko=((segs[sx.lastIdx].ko||'')+t.text);store.set('segs',segs);updateSegDom(sx.lastIdx);
+        }else sx.cur.ko+=t.text;
+      }else{
+        // 긴 독백: 문장이 끝났고 그 번역도 받았다면 새 블록 시작
+        if(sx.cur.en.length>220&&/[.?!]["')]*\s*$/.test(sx.cur.en)&&sx.koSinceEn) sxClose();
+        if(!sx.cur.en) sx.cur.t=Date.now();
+        sx.cur.en+=t.text; sx.afterClose=false; sx.koSinceEn=false;
+      }
+      if(isKo) sx.koSinceEn=true;
+    }else{
+      if(isKo) nfKo+=t.text; else nfEn+=t.text;
+    }
+  }
+  sx.nfEn=nfEn; sx.nfKo=nfKo;
+  sxShowLive();
+}
+function sxDownsample(buf,rate){
+  const ratio=rate/16000, n=Math.floor(buf.length/ratio), out=new Int16Array(n);
+  for(let i=0;i<n;i++){
+    const s=Math.floor(i*ratio), e=Math.min(buf.length,Math.floor((i+1)*ratio));
+    let sum=0;for(let j=s;j<e;j++)sum+=buf[j];
+    const v=Math.max(-1,Math.min(1,sum/Math.max(1,e-s)));
+    out[i]=v<0?v*0x8000:v*0x7fff;
+  }
+  return out;
+}
+function sxConnect(){
+  if(!sx||!running) return;
+  setStatus(true,'Soniox 연결 중…');
+  const ws=new WebSocket(SONIOX_URL); sx.ws=ws;
+  ws.binaryType='arraybuffer';
+  ws.onopen=()=>{ws.send(JSON.stringify(sxConfig()));setStatus(true,'듣는 중 (Soniox)');sx.retry=0};
+  ws.onmessage=e=>{
+    let m;try{m=JSON.parse(e.data)}catch(err){return}
+    if(m.error_code||m.error_message){
+      const code=m.error_code;
+      toast('Soniox 오류 '+(code||'')+': '+(m.error_message||''));
+      if(code===401||code===402||code===403){sx.fatal=true;stop();}
+      return;
+    }
+    if(m.tokens) sxOnTokens(m.tokens);
+    if(m.finished){sx.finished=true;}
+  };
+  ws.onerror=()=>{};
+  ws.onclose=()=>{
+    if(sx&&sx.ws===ws&&running&&!sx.fatal){
+      // 끊기면 지금까지 들은 것 확정 후 재연결
+      sx.cur.en+=sx.nfEn; sx.cur.ko+=sx.nfKo; sx.nfEn=sx.nfKo=''; sxClose(); sxShowLive();
+      sx.retry=(sx.retry||0)+1;
+      setStatus(true,'재연결 중…');
+      setTimeout(sxConnect,Math.min(5000,500*sx.retry));
+    }
+  };
+}
+async function sxStart(){
+  if(!sxKey()){toast('설정에서 Soniox API 키를 먼저 입력하세요');$('sheet').classList.add('open');return false}
+  const AC=window.AudioContext||window.webkitAudioContext;
+  const ctx=new AC();
+  let stream;
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:true,autoGainControl:true}});
+  }catch(e){ctx.close();toast('마이크 권한이 필요합니다. 설정 › Safari › 마이크를 확인하세요.');return false}
+  await ctx.resume();
+  const src=ctx.createMediaStreamSource(stream);
+  const proc=ctx.createScriptProcessor(4096,1,1);
+  sx={ctx,stream,proc,src,cur:{t:Date.now(),en:'',ko:''},nfEn:'',nfKo:'',afterClose:false,lastIdx:null,koSinceEn:false,retry:0};
+  proc.onaudioprocess=ev=>{
+    if(!sx||!sx.ws||sx.ws.readyState!==1||sx.stopping) return;
+    sx.ws.send(sxDownsample(ev.inputBuffer.getChannelData(0),ctx.sampleRate).buffer);
+  };
+  src.connect(proc);proc.connect(ctx.destination);
+  sxConnect();
+  return true;
+}
+function sxStop(){
+  if(!sx) return;
+  const s=sx; s.stopping=true;
+  try{s.ws&&s.ws.readyState===1&&s.ws.send('')}catch(e){}
+  const done=()=>{
+    if(sx!==s) return;
+    s.cur.en+=s.nfEn; s.cur.ko+=s.nfKo; s.nfEn=s.nfKo=''; sxClose(); interimEl.innerHTML='';
+    try{s.ws&&s.ws.close()}catch(e){}
+    try{s.proc.disconnect();s.src.disconnect()}catch(e){}
+    s.stream.getTracks().forEach(t=>t.stop());
+    s.ctx.close().catch(()=>{});
+    sx=null; setStatus(false,'멈춤');
+  };
+  const t0=Date.now();
+  (function wait(){ if(s.finished||Date.now()-t0>3000||!s.ws||s.ws.readyState>1) done(); else setTimeout(wait,100); })();
+}
 async function keepAwake(){
   try{if('wakeLock' in navigator){wakeLock=await navigator.wakeLock.request('screen')}}catch(e){}
 }
 document.addEventListener('visibilitychange',()=>{
-  if(document.visibilityState==='visible'&&running){keepAwake();try{rec.start()}catch(e){}}
+  if(document.visibilityState!=='visible'||!running) return;
+  keepAwake();
+  if(sx){sx.ctx.resume().catch(()=>{});if(!sx.ws||sx.ws.readyState>1)sxConnect();}
+  else{try{rec.start()}catch(e){}}
 });
-function start(){
+async function start(){
+  if(prefs.engine==='soniox'){
+    running=true;
+    $('toggle').classList.add('on');$('toggle').textContent='■ 멈춤';
+    if(!(await sxStart())){running=false;$('toggle').classList.remove('on');$('toggle').textContent='▶ 시작';return}
+    $('empty').style.display='none';keepAwake();return;
+  }
   if(!SR){toast('이 브라우저는 음성 인식을 지원하지 않습니다. 아이폰 Safari로 여세요.');return}
   running=true;
   $('toggle').classList.add('on');$('toggle').textContent='■ 멈춤';
@@ -280,7 +437,7 @@ function start(){
 function stop(){
   running=false;
   $('toggle').classList.remove('on');$('toggle').textContent='▶ 시작';
-  try{rec&&rec.stop()}catch(e){}
+  if(sx) sxStop(); else {try{rec&&rec.stop()}catch(e){}}
   if(wakeLock){wakeLock.release().catch(()=>{});wakeLock=null}
 }
 $('toggle').onclick=()=>running?stop():start();
@@ -317,11 +474,13 @@ $('sheet').onclick=e=>{if(e.target.id==='sheet')$('sheet').classList.remove('ope
 $('size').oninput=e=>{prefs.size=+e.target.value;applyPrefs()};
 $('lang').onchange=e=>{prefs.lang=e.target.value;applyPrefs();if(running){try{rec.stop()}catch(err){}}};
 $('view').onchange=e=>{prefs.view=e.target.value;applyPrefs()};
-$('tx').onchange=e=>{prefs.tx=e.target.value;applyPrefs();render()};
+$('engine').onchange=e=>{if(running)stop();prefs.engine=e.target.value;applyPrefs()};
+$('sxkeySave').onclick=()=>{const v=$('sxkey').value.trim();if(!v){toast('키를 붙여넣으세요');return}store.set('sxkey',v);$('sxkey').value='';applyPrefs();toast('키를 저장했습니다')};
+$('tx').onchange=e=>{prefs.tx=e.target.value;applyPrefs();render();if(sx){try{sx.ws.close()}catch(err){}}};
 
 applyPrefs();render();
 feed.scrollTop=feed.scrollHeight;
-if(!SR) setStatus(false,'음성 인식 미지원 브라우저');
+if(!SR&&prefs.engine!=='soniox') setStatus(false,'음성 인식 미지원 브라우저');
 // 번역 안 된 채 남은 문장 다시 번역
 segs.forEach((s,i)=>{if(s.ko==null&&prefs.tx!=='off'){translate(s.en).then(ko=>{if(ko){segs[i].ko=ko;store.set('segs',segs);updateSegDom(i)}})}});
 }
